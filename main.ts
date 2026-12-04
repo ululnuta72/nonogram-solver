@@ -1,14 +1,14 @@
-// Nonogram solver: fast line propagation over a block automaton, then
-// probing search. Work is budgeted by line-solve counts, never by the
-// clock, so two executions of the same set produce identical output.
+// Nonogram solver: exact line propagation (bitset automaton DP) plus
+// loopy belief propagation between row and column factors; confident
+// cells are fixed in batches, with backtracking search as the finisher.
+// All budgets are counted in work units, never the clock, so repeated
+// executions produce identical output.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// A line automaton: states are (block b, run r), flattened. emptyNext /
-// fillNext give the next state or -1. endOk marks states that may end.
 function makeAutomaton(clues) {
   const blocks = clues.length;
   const offset = [];
@@ -42,8 +42,6 @@ function makeAutomaton(clues) {
   return { total, emptyNext, fillNext, endOk, fillable, r0, endB, endOkMask };
 }
 
-// Solve one line in place: cells is a scratch Int8Array view of length n.
-// Returns false on contradiction; writes forced values into `out`.
 function solveLine(auto, cells, n, out, fwd, bwd) {
   fwd[0] = 1n;
   for (let i = 0; i < n; i++) {
@@ -74,6 +72,58 @@ function solveLine(auto, cells, n, out, fwd, bwd) {
   return true;
 }
 
+// Weighted line DP for belief propagation. L[i] is the prior log-odds
+// for cell i being filled; fixed cells override. out[i] receives the
+// posterior probability of filled, prior included.
+function lineBP(auto, cells, L, n, F, B, out, W) {
+  const S = auto.total;
+  const emptyNext = auto.emptyNext, fillNext = auto.fillNext, endOk = auto.endOk;
+  for (let i = 0; i < n; i++) W[i] = cells[i] === 0 ? 0 : Math.exp(Math.max(-30, Math.min(30, L[i])));
+  F.fill(0, 0, (n + 1) * S); F[0] = 1;
+  for (let i = 0; i < n; i++) {
+    const w1 = W[i], w0 = cells[i] === 1 ? 0 : 1;
+    const base = i * S, nb = (i + 1) * S;
+    let sum = 0;
+    for (let s = 0; s < S; s++) {
+      const v = F[base + s]; if (!v) continue;
+      if (w0) { const t = emptyNext[s]; if (t >= 0) F[nb + t] += v * w0; }
+      if (w1) { const t = fillNext[s]; if (t >= 0) F[nb + t] += v * w1; }
+    }
+    for (let s = 0; s < S; s++) sum += F[nb + s];
+    if (!sum) return false;
+    const inv = 1 / sum;
+    for (let s = 0; s < S; s++) F[nb + s] *= inv;
+  }
+  B.fill(0, 0, (n + 1) * S);
+  for (let s = 0; s < S; s++) if (endOk[s]) B[n * S + s] = 1;
+  for (let i = n - 1; i >= 0; i--) {
+    const w1 = W[i], w0 = cells[i] === 1 ? 0 : 1;
+    const base = i * S, nb = (i + 1) * S;
+    let sum = 0;
+    for (let s = 0; s < S; s++) {
+      let v = 0;
+      if (w0) { const t = emptyNext[s]; if (t >= 0) v += w0 * B[nb + t]; }
+      if (w1) { const t = fillNext[s]; if (t >= 0) v += w1 * B[nb + t]; }
+      B[base + s] = v; sum += v;
+    }
+    if (!sum) return false;
+    const inv = 1 / sum;
+    for (let s = 0; s < S; s++) B[base + s] *= inv;
+  }
+  for (let i = 0; i < n; i++) {
+    if (cells[i] !== -1) { out[i] = cells[i]; continue; }
+    const base = i * S, nb = (i + 1) * S, w1 = W[i];
+    let p1 = 0, p0 = 0;
+    for (let s = 0; s < S; s++) {
+      const f = F[base + s]; if (!f) continue;
+      const tf = fillNext[s]; if (tf >= 0) p1 += f * w1 * B[nb + tf];
+      const te = emptyNext[s]; if (te >= 0) p0 += f * B[nb + te];
+    }
+    out[i] = (p1 + p0) ? p1 / (p1 + p0) : 0.5;
+  }
+  return true;
+}
+
 class Puzzle {
   constructor(w, h, rowClues, colClues) {
     this.w = w; this.h = h;
@@ -81,12 +131,25 @@ class Puzzle {
     this.colAutos = colClues.map(makeAutomaton);
     this.grid = new Int8Array(w * h).fill(-1);
     const maxN = Math.max(w, h);
+    const maxS = Math.max(...this.rowAutos.map((a) => a.total), ...this.colAutos.map((a) => a.total));
     this.fwd = new Array(maxN + 1).fill(0n);
     this.bwd = new Array(maxN + 1).fill(0n);
+    this.F = new Float64Array((maxN + 1) * maxS);
+    this.B = new Float64Array((maxN + 1) * maxS);
     this.lineBuf = new Int8Array(maxN);
     this.outBuf = new Int8Array(maxN);
-    this.work = 0;
-    this.workBudget = Infinity;
+    this.priorBuf = new Float64Array(maxN);
+    this.postBuf = new Float64Array(maxN);
+    this.wBuf = new Float64Array(maxN);
+    this.threshold = 4;
+    this.batchCap = 24;
+    this.bpPerIter = 3;
+    this.damping = 0.5;
+    this.bpRounds = 0;
+    this.mr = new Float64Array(w * h);
+    this.mc = new Float64Array(w * h);
+    this.nodes = 0;
+    this.nodeBudget = 4000;
   }
   propagate() {
     const { w, h, grid } = this;
@@ -97,7 +160,6 @@ class Puzzle {
       for (let i = 0; i < h; i++) {
         if (!rowDirty[i]) continue;
         rowDirty[i] = 0; rowsLeft--;
-        if (++this.work > this.workBudget) return false;
         for (let j = 0; j < w; j++) this.lineBuf[j] = grid[i * w + j];
         if (!solveLine(this.rowAutos[i], this.lineBuf, w, this.outBuf, this.fwd, this.bwd)) return false;
         for (let j = 0; j < w; j++) {
@@ -110,7 +172,6 @@ class Puzzle {
       for (let j = 0; j < w; j++) {
         if (!colDirty[j]) continue;
         colDirty[j] = 0; colsLeft--;
-        if (++this.work > this.workBudget) return false;
         for (let i = 0; i < h; i++) this.lineBuf[i] = grid[i * w + j];
         if (!solveLine(this.colAutos[j], this.lineBuf, h, this.outBuf, this.fwd, this.bwd)) return false;
         for (let i = 0; i < h; i++) {
@@ -128,84 +189,96 @@ class Puzzle {
     for (let i = 0; i < this.grid.length; i++) if (this.grid[i] === -1) c++;
     return c;
   }
-  clone() {
-    const p = Object.create(Puzzle.prototype);
-    Object.assign(p, this);
-    p.grid = Int8Array.from(this.grid);
-    p.fwd = new Array(this.fwd.length).fill(0n);
-    p.bwd = new Array(this.bwd.length).fill(0n);
-    p.lineBuf = new Int8Array(this.lineBuf.length);
-    p.outBuf = new Int8Array(this.outBuf.length);
-    return p;
-  }
-  // Branch cell: unknown whose row+column hold the fewest unknowns.
-  pickCell() {
+  // Run belief-propagation rounds; returns false on contradiction.
+  runBP(rounds) {
     const { w, h, grid } = this;
-    const rowUnknown = new Int32Array(h);
-    const colUnknown = new Int32Array(w);
-    for (let i = 0; i < h; i++) for (let j = 0; j < w; j++) {
-      if (grid[i * w + j] === -1) { rowUnknown[i]++; colUnknown[j]++; }
-    }
-    let best = -1, bestScore = Infinity;
-    for (let i = 0; i < h; i++) for (let j = 0; j < w; j++) {
-      if (grid[i * w + j] !== -1) continue;
-      const score = rowUnknown[i] + colUnknown[j];
-      if (score < bestScore) { bestScore = score; best = i * w + j; }
-    }
-    return best;
-  }
-  // Fully probing: try both values of candidate cells; a contradiction
-  // fixes the cell, and cells forced under both values are fixed too.
-  probeRound() {
-    const { w, h, grid } = this;
-    const rowUnknown = new Int32Array(h);
-    const colUnknown = new Int32Array(w);
-    for (let i = 0; i < h; i++) for (let j = 0; j < w; j++) {
-      if (grid[i * w + j] === -1) { rowUnknown[i]++; colUnknown[j]++; }
-    }
-    const candidates = [];
-    for (let i = 0; i < h; i++) for (let j = 0; j < w; j++) {
-      if (grid[i * w + j] === -1) candidates.push([rowUnknown[i] + colUnknown[j], i * w + j]);
-    }
-    candidates.sort((a, b) => a[0] - b[0]);
-    let changed = false;
-    for (const [, idx] of candidates.slice(0, 24)) {
-      if (this.grid[idx] !== -1) continue;
-      const asFill = this.clone(); asFill.grid[idx] = 1;
-      const fillOk = asFill.propagate();
-      const asEmpty = this.clone(); asEmpty.grid[idx] = 0;
-      const emptyOk = asEmpty.propagate();
-      this.work = Math.max(this.work, asFill.work, asEmpty.work);
-      if (!fillOk && !emptyOk) return false;
-      if (!fillOk) { this.grid.set(asEmpty.grid); changed = true; continue; }
-      if (!emptyOk) { this.grid.set(asFill.grid); changed = true; continue; }
-      for (let k = 0; k < this.grid.length; k++) {
-        if (this.grid[k] === -1 && asFill.grid[k] !== -1 && asFill.grid[k] === asEmpty.grid[k]) {
-          this.grid[k] = asFill.grid[k];
-          changed = true;
+    const damp = this.damping;
+    for (let r = 0; r < rounds; r++) {
+      this.bpRounds++;
+      let maxChange = 0;
+      for (let i = 0; i < h; i++) {
+        let hasUnknown = false;
+        for (let j = 0; j < w; j++) { const v = grid[i * w + j]; this.lineBuf[j] = v; this.priorBuf[j] = this.mc[i * w + j]; if (v === -1) hasUnknown = true; }
+        if (!hasUnknown) continue;
+        if (!lineBP(this.rowAutos[i], this.lineBuf, this.priorBuf, w, this.F, this.B, this.postBuf, this.wBuf)) return false;
+        for (let j = 0; j < w; j++) {
+          if (grid[i * w + j] !== -1) continue;
+          const p = Math.min(0.999999, Math.max(0.000001, this.postBuf[j]));
+          const ext = Math.log(p / (1 - p)) - this.mc[i * w + j];
+          const nv = (1 - damp) * this.mr[i * w + j] + damp * ext;
+          maxChange = Math.max(maxChange, Math.abs(nv - this.mr[i * w + j]));
+          this.mr[i * w + j] = nv;
         }
       }
-      if (this.work > this.workBudget) break;
+      for (let j = 0; j < w; j++) {
+        let hasUnknown = false;
+        for (let i = 0; i < h; i++) { const v = grid[i * w + j]; this.lineBuf[i] = v; this.priorBuf[i] = this.mr[i * w + j]; if (v === -1) hasUnknown = true; }
+        if (!hasUnknown) continue;
+        if (!lineBP(this.colAutos[j], this.lineBuf, this.priorBuf, h, this.F, this.B, this.postBuf, this.wBuf)) return false;
+        for (let i = 0; i < h; i++) {
+          if (grid[i * w + j] !== -1) continue;
+          const p = Math.min(0.999999, Math.max(0.000001, this.postBuf[i]));
+          const ext = Math.log(p / (1 - p)) - this.mr[i * w + j];
+          const nv = (1 - damp) * this.mc[i * w + j] + damp * ext;
+          maxChange = Math.max(maxChange, Math.abs(nv - this.mc[i * w + j]));
+          this.mc[i * w + j] = nv;
+        }
+      }
+      if (maxChange < 0.005) break;
     }
-    return changed ? this.propagate() : true;
+    return true;
   }
-  search(depth) {
+  belief(k) { return this.mr[k] + this.mc[k]; }
+  search() {
+    if (++this.nodes > this.nodeBudget) return null;
     if (!this.propagate()) return null;
-    if (this.unknownCount() === 0) return this;
-    if (this.work > this.workBudget) return null;
-    if (depth < 10 && !this.probeRound()) return null;
-    if (this.unknownCount() === 0) return this;
-    if (this.work > this.workBudget) return null;
-    const idx = this.pickCell();
-    for (const value of [1, 0]) {
-      const child = this.clone();
-      child.grid[idx] = value;
-      child.work = this.work;
-      const solved = child.search(depth + 1);
-      if (solved) return solved;
-      this.work = child.work;
-      if (this.work > this.workBudget) return null;
+    let u = this.unknownCount();
+    if (!u) return this;
+    // Decimate: BP rounds, then fix the most strongly-believed cells
+    // in a small batch. If a batch contradicts, undo it and fall
+    // through to branching on the most confident cell instead.
+    for (let round = 0; round < 200 && u > 0; round++) {
+      if (!this.runBP(this.bpPerIter)) return null;
+      const cand = [];
+      for (let k = 0; k < this.grid.length; k++) {
+        if (this.grid[k] !== -1) continue;
+        const l = this.belief(k);
+        if (Math.abs(l) >= this.threshold) cand.push([Math.abs(l), k, l >= 0 ? 1 : 0]);
+      }
+      if (!cand.length) break;
+      cand.sort((a, b) => b[0] - a[0]);
+      const snapshot = Int8Array.from(this.grid);
+      let fixCount = Math.min(cand.length, this.batchCap);
+      while (fixCount < cand.length && cand[fixCount][0] >= 7 && fixCount < 240) fixCount++;
+      for (const [, k, v] of cand.slice(0, fixCount)) this.grid[k] = v;
+      if (!this.propagate()) { this.grid.set(snapshot); break; }
+      u = this.unknownCount();
+      if (!u) return this;
     }
+    u = this.unknownCount();
+    if (!u) return this;
+    if (this.nodes > this.nodeBudget) return null;
+    // Branch on the most confident remaining cell.
+    let bestK = -1, bestConf = -1, bestVal = 1;
+    for (let k = 0; k < this.grid.length; k++) {
+      if (this.grid[k] !== -1) continue;
+      const l = this.belief(k);
+      if (Math.abs(l) > bestConf) { bestConf = Math.abs(l); bestK = k; bestVal = l >= 0 ? 1 : 0; }
+    }
+    if (bestK < 0) return this;
+    const snapshot = Int8Array.from(this.grid);
+    const mrSnap = Float64Array.from(this.mr);
+    const mcSnap = Float64Array.from(this.mc);
+    for (const value of [bestVal, 1 - bestVal]) {
+      this.grid.set(snapshot);
+      this.mr.set(mrSnap);
+      this.mc.set(mcSnap);
+      this.grid[bestK] = value;
+      const solved = this.search();
+      if (solved) return solved;
+      if (this.nodes > this.nodeBudget) return null;
+    }
+    this.grid.set(snapshot);
     return null;
   }
 }
@@ -221,14 +294,36 @@ const ids = readdirSync(I).sort();
 for (const id of ids) {
   const text = readFileSync(join(I, id, 'puzzle.txt'), 'utf8');
   const puzzle = parsePuzzle(text);
-  // Work budget in line solves, scaled so the whole set stays in the wall.
-  puzzle.workBudget = Math.floor(9000000 / Math.max(puzzle.w, puzzle.h));
-  const solved = puzzle.search(0);
+  const attempts = [
+    { threshold: 3.5, batchCap: 100000, bpPerIter: 6, damping: 0.5, nodeBudget: 40 },
+    { threshold: 4, batchCap: 24, bpPerIter: 2, damping: 0.5, nodeBudget: 260 },
+    { threshold: 5.5, batchCap: 12, bpPerIter: 3, damping: 0.35, nodeBudget: 260 },
+    { threshold: 3, batchCap: 48, bpPerIter: 2, damping: 0.65, nodeBudget: 260 },
+    { threshold: 6.5, batchCap: 6, bpPerIter: 5, damping: 0.5, nodeBudget: 200 },
+  ];
+  let solved = null;
+  for (const cfg of attempts) {
+    puzzle.grid.fill(-1);
+    puzzle.mr.fill(0);
+    puzzle.mc.fill(0);
+    puzzle.nodes = 0;
+    puzzle.threshold = cfg.threshold;
+    puzzle.batchCap = cfg.batchCap;
+    puzzle.bpPerIter = cfg.bpPerIter;
+    puzzle.damping = cfg.damping;
+    puzzle.nodeBudget = cfg.nodeBudget;
+    solved = puzzle.search();
+    if (solved) break;
+    if (puzzle.bpRounds > 900) break;
+  }
   const grid = solved ? solved.grid : puzzle.grid;
   const rows = [];
   for (let i = 0; i < puzzle.h; i++) {
     let row = '';
-    for (let j = 0; j < puzzle.w; j++) row += grid[i * puzzle.w + j] === 1 ? '#' : '.';
+    for (let j = 0; j < puzzle.w; j++) {
+      const v = grid[i * puzzle.w + j];
+      row += v === 1 ? '#' : v === 0 ? '.' : (puzzle.belief(i * puzzle.w + j) >= 0 ? '#' : '.');
+    }
     rows.push(row);
   }
   mkdirSync(join(O, id), { recursive: true });
